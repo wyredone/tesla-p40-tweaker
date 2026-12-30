@@ -455,6 +455,7 @@ class P40TunerApp(tk.Tk):
         self.smi = find_nvidia_smi()
         self.gpus: list[Gpu] = []
         self.info: dict[str, str] = {}
+        self.power_filled_for: str | None = None
         self.proc: subprocess.Popen | None = None
         self.gpu_busy = False
         self.poll_pending = False
@@ -830,6 +831,9 @@ class P40TunerApp(tk.Tk):
             self.vars["gpu_uuid"].set(gpu.uuid)
         self.status_var.set(f"Selected {gpu.name}")
         self._update_preview()
+        # Queued ahead of telemetry, so clocks are filled before buttons enable.
+        if not (self.vars["mem_clock"].get() or self.vars["gfx_clock"].get()):
+            self.detect_max_clocks(only_if_empty=True)
         self.refresh_status()
 
     def _query_job(self, uuid: str):
@@ -884,8 +888,11 @@ class P40TunerApp(tk.Tk):
         self.clocks_var.set(clocks_are_raised(info))
         low, high = info["power.min_limit"], info["power.max_limit"]
         self.power_hint.configure(text=f"Card range: {low} to {high} W")
-        if not self.vars["power"].get():
-            self.vars["power"].set(info["power.default_limit"])
+        # Fill the default once per card, never while the user is editing.
+        if self.power_filled_for != result[0]:
+            self.power_filled_for = result[0]
+            if not self.vars["power"].get():
+                self.vars["power"].set(info["power.default_limit"])
 
     def _enable_gpu(self, enabled: bool) -> None:
         for widget in self.gpu_buttons:
@@ -963,7 +970,7 @@ class P40TunerApp(tk.Tk):
             return
         self._change([["-e", "1" if enable else "0"]], f"{word} ECC (reboot needed)")
 
-    def detect_max_clocks(self) -> None:
+    def detect_max_clocks(self, only_if_empty: bool = False) -> None:
         uuid = self._target_uuid()
         if not uuid:
             return
@@ -975,6 +982,9 @@ class P40TunerApp(tk.Tk):
                 pair = max_supported_pair(result[1])
             if not pair:
                 self.status_var.set("Could not detect supported clocks.")
+                return
+            if only_if_empty and (self.vars["mem_clock"].get()
+                                  or self.vars["gfx_clock"].get()):
                 return
             self.vars["mem_clock"].set(str(pair[0]))
             self.vars["gfx_clock"].set(str(pair[1]))

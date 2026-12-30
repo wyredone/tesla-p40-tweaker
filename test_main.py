@@ -1,5 +1,6 @@
-"""Run with: python -m unittest -v   (no GPU needed)"""
+"""Run with: python -m unittest -v   (no GPU needed; window tests need a display)"""
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -95,6 +96,69 @@ class LogicTests(unittest.TestCase):
             path = Path(folder) / "x" / "settings.json"
             main.save_settings(path, {"ctx": "4096"})
             self.assertEqual(main.load_settings(path), {"ctx": "4096"})
+
+
+UUID_LINE = "0, Tesla P40, " + UUID
+STATUS_LINE = ("Tesla P40, " + UUID + ", 40, 50, 250.00, 250.00, 125.00, 250.00, "
+               "544, 405, 1303, 3615, 1303, 3615, [N/A], Enabled, Enabled")
+
+
+def fake_smi(cmd, timeout=20):
+    text = " ".join(cmd)
+    if "index,name,uuid" in text:
+        return 0, UUID_LINE
+    if "SUPPORTED_CLOCKS" in text:
+        return 0, "Memory : 3615 MHz\n  Graphics : 1531 MHz"
+    return 0, STATUS_LINE
+
+
+class WindowTests(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("find_nvidia_smi", lambda: "smi"),
+                            ("run_capture", fake_smi)):
+            patcher = mock.patch.object(main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "settings.json"
+
+    def open_app(self):
+        try:
+            app = main.P40TunerApp(self.path)
+        except main.tk.TclError as exc:
+            self.skipTest(f"No display: {exc}")
+        self.addCleanup(app.destroy)
+        self.addCleanup(setattr, app, "closing", True)
+        self.pump(app, lambda: app.info)
+        return app
+
+    def pump(self, app, until=lambda: False, seconds=3.0):
+        end = time.time() + seconds
+        while time.time() < end and not until():
+            app.update()
+            time.sleep(0.01)
+
+    def test_clocks_are_detected_on_first_run(self):
+        app = self.open_app()
+        self.assertEqual(app.vars["mem_clock"].get(), "3615")
+        self.assertEqual(app.vars["gfx_clock"].get(), "1531")
+
+    def test_saved_clocks_are_kept(self):
+        main.save_settings(self.path, {"mem_clock": "3615", "gfx_clock": "1303",
+                                       "gpu_uuid": UUID})
+        app = self.open_app()
+        self.assertEqual(app.vars["gfx_clock"].get(), "1303")
+
+    def test_cleared_power_box_stays_empty(self):
+        app = self.open_app()
+        self.assertEqual(app.vars["power"].get(), "250.00")
+        app.vars["power"].set("")
+        app.refresh_status()
+        self.pump(app, lambda: not app.poll_pending)
+        app.discover()
+        self.pump(app, seconds=0.5)
+        self.assertEqual(app.vars["power"].get(), "")
 
 
 if __name__ == "__main__":
